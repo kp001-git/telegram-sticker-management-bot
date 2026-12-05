@@ -1,9 +1,17 @@
 import os
 import logging
 from dotenv import load_dotenv
-from telegram import Update, InputSticker, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import (
+    Update,
+    InputSticker,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    BotCommand,
+    BotCommandScopeDefault,
+    BotCommandScopeChat,
+)
 from telegram.ext import ApplicationBuilder, ContextTypes, CommandHandler, ConversationHandler, MessageHandler, CallbackQueryHandler, filters
-from telegram.error import RetryAfter, TimedOut, NetworkError
+from telegram.error import RetryAfter, TimedOut, NetworkError, Forbidden
 import string
 import random
 import asyncio
@@ -21,6 +29,7 @@ from translations import TRANSLATIONS
 # Load environment variables
 load_dotenv()
 BOT_TOKEN = os.getenv("BOT_TOKEN")
+ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
 
 # Setup logging
 logging.basicConfig(
@@ -62,8 +71,30 @@ def add_user_pack(user_id, pack_name):
         packs[user_id_str].append(pack_name)
     save_user_packs(packs)
 
+def load_users():
+    if os.path.exists('users.json'):
+        with open('users.json', 'r') as f:
+            return json.load(f)
+    return []
+
+def save_user(user_id):
+    users = load_users()
+    user_id_str = str(user_id)
+    if user_id_str not in users:
+        users.append(user_id_str)
+        with open('users.json', 'w') as f:
+            json.dump(users, f)
+
+def get_all_unique_users():
+    # Combine IDs from users.json, user_packs.json, and user_langs.json
+    all_ids = set(load_users())
+    all_ids.update(load_user_packs().keys())
+    all_ids.update(load_user_langs().keys())
+    return list(all_ids)
+
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
+    save_user(user_id)
     lang = get_lang(user_id)
     t = TRANSLATIONS.get(lang, TRANSLATIONS['en'])
     
@@ -167,6 +198,10 @@ APPENDPACK_SRC = 21
 
 MERGEPACK_CONFIRM_PARTIAL = 22
 APPENDPACK_CONFIRM_PARTIAL = 23
+
+NEWPACK_TITLE = 24
+NEWPACK_FIRST_STICKER = 25
+NEWPACK_EMOJI = 26
 
 async def clonepack_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     keyboard = [[InlineKeyboardButton("Cancel", callback_data="cancel_clone")]]
@@ -1073,12 +1108,295 @@ async def cancel_mix_callback(update: Update, context: ContextTypes.DEFAULT_TYPE
     context.user_data['mix_stickers'] = []
     return ConversationHandler.END
 
+# --- NEWPACK ---
+async def newpack_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    keyboard = [[InlineKeyboardButton("Cancel", callback_data="cancel_newpack")]]
+    await update.message.reply_text(
+        "Let's create a new sticker pack! 🎨\n\nSend me the **title** for your new pack:",
+        reply_markup=InlineKeyboardMarkup(keyboard),
+        parse_mode="Markdown"
+    )
+    return NEWPACK_TITLE
+
+async def cancel_newpack_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.callback_query.answer()
+    await update.callback_query.edit_message_text("Pack creation cancelled.")
+    context.user_data.pop('newpack_title', None)
+    context.user_data.pop('newpack_sticker_data', None)
+    return ConversationHandler.END
+
+async def newpack_receive_title(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    title = update.message.text.strip()
+    if not title or len(title) > 64:
+        await update.message.reply_text("Please send a valid title (1–64 characters).")
+        return NEWPACK_TITLE
+
+    context.user_data['newpack_title'] = title
+
+    keyboard = [[InlineKeyboardButton("Cancel", callback_data="cancel_newpack")]]
+    await update.message.reply_text(
+        f"Title set to **{title}**!\n\nNow send me the **first sticker** for this pack, or send any **image/photo** and I'll convert it into your first sticker:",
+        reply_markup=InlineKeyboardMarkup(keyboard),
+        parse_mode="Markdown"
+    )
+    return NEWPACK_FIRST_STICKER
+
+async def newpack_receive_first_sticker(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not context.user_data.get('newpack_title'):
+        await update.message.reply_text("Session expired. Please start again with /newpack.")
+        return ConversationHandler.END
+
+    status_msg = await update.message.reply_text("Preparing your sticker... ⏳")
+
+    try:
+        if update.message.sticker:
+            sticker = update.message.sticker
+            sticker_format = "animated" if sticker.is_animated else ("video" if sticker.is_video else "static")
+            context.user_data['newpack_sticker_data'] = {
+                'type': 'file_id',
+                'payload': sticker.file_id,
+                'format': sticker_format,
+                'default_emojis': [sticker.emoji or "👍"]
+            }
+
+        elif update.message.photo or (update.message.document and update.message.document.mime_type and update.message.document.mime_type.startswith('image/')):
+            if update.message.photo:
+                file = await update.message.photo[-1].get_file()
+            else:
+                file = await update.message.document.get_file()
+
+            file_bytes = await file.download_as_bytearray()
+            img = Image.open(BytesIO(file_bytes)).convert("RGBA")
+
+            width, height = img.size
+            if width > height:
+                new_width = 512
+                new_height = int(512 * (height / width))
+            else:
+                new_height = 512
+                new_width = int(512 * (width / height))
+
+            img = img.resize((new_width, new_height), Image.Resampling.LANCZOS)
+
+            out_io = BytesIO()
+            img.save(out_io, format="WEBP")
+
+            context.user_data['newpack_sticker_data'] = {
+                'type': 'bytes',
+                'payload': out_io.getvalue(),
+                'format': 'static',
+                'default_emojis': ["👍"]
+            }
+
+        else:
+            await status_msg.delete()
+            await update.message.reply_text("Please send a valid sticker or an image file (JPG/PNG).")
+            return NEWPACK_FIRST_STICKER
+
+        await status_msg.delete()
+
+        default_preview = "".join(context.user_data['newpack_sticker_data']['default_emojis'])
+        keyboard = [
+            [InlineKeyboardButton(f"Use Default ({default_preview})", callback_data="skip_newpack_emoji")],
+            [InlineKeyboardButton("Cancel", callback_data="cancel_newpack")]
+        ]
+        await update.message.reply_text(
+            "Got it! Now send one or more **emojis** to assign to this sticker (e.g. `😂 🔥`), or tap below (or send /skip) to use the default:",
+            reply_markup=InlineKeyboardMarkup(keyboard),
+            parse_mode="Markdown"
+        )
+        return NEWPACK_EMOJI
+
+    except Exception as e:
+        logger.error(f"Error preparing sticker for new pack: {e}")
+        await status_msg.edit_text(f"Failed to process sticker/image. Error: {e}")
+        return ConversationHandler.END
+
+async def newpack_receive_emoji(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    title = context.user_data.get('newpack_title')
+    sticker_data = context.user_data.get('newpack_sticker_data')
+
+    if not title or not sticker_data:
+        if update.callback_query:
+            await update.callback_query.answer()
+            await update.callback_query.edit_message_text("Session expired. Please start again with /newpack.")
+        else:
+            await update.message.reply_text("Session expired. Please start again with /newpack.")
+        return ConversationHandler.END
+
+    # Determine emoji list from callback skip, /skip command, or user message
+    if update.callback_query:
+        await update.callback_query.answer()
+        emojis = sticker_data['default_emojis']
+        status_msg = await update.callback_query.edit_message_text("Creating your new sticker pack... ⏳")
+    elif update.message and update.message.text and update.message.text.strip().startswith('/skip'):
+        emojis = sticker_data['default_emojis']
+        status_msg = await update.message.reply_text("Creating your new sticker pack... ⏳")
+    else:
+        emojis = [c for c in update.message.text if not c.isspace()]
+        if not emojis:
+            await update.message.reply_text("No valid emojis found. Please send at least one emoji (e.g. `😎`).", parse_mode="Markdown")
+            return NEWPACK_EMOJI
+        status_msg = await update.message.reply_text("Creating your new sticker pack... ⏳")
+
+    try:
+        bot_info = await context.bot.get_me()
+        random_string = ''.join(random.choices(string.ascii_lowercase + string.digits, k=5))
+        new_pack_name = f"pack_{update.effective_user.id}_{random_string}_by_{bot_info.username}"
+
+        if sticker_data['type'] == 'file_id':
+            sticker_input = sticker_data['payload']
+        else:
+            sticker_input = BytesIO(sticker_data['payload'])
+            sticker_input.name = "sticker.webp"
+
+        input_sticker = InputSticker(sticker_input, emojis, format=sticker_data['format'])
+
+        await context.bot.create_new_sticker_set(
+            user_id=update.effective_user.id,
+            name=new_pack_name,
+            title=title,
+            stickers=[input_sticker],
+            sticker_type="regular",
+            read_timeout=120,
+            write_timeout=120,
+            connect_timeout=120
+        )
+
+        add_user_pack(update.effective_user.id, new_pack_name)
+
+        keyboard = [[InlineKeyboardButton("Open Pack", url=f"https://t.me/addstickers/{new_pack_name}")]]
+        await status_msg.delete()
+        await context.bot.send_message(
+            chat_id=update.effective_chat.id,
+            text=(
+                f"✅ New pack **{title}** created!\n"
+                f"Emoji(s): {''.join(emojis)}\n"
+                f"Link: t.me/addstickers/{new_pack_name}\n\n"
+                f"You can add more stickers to it anytime using /addsticker."
+            ),
+            reply_markup=InlineKeyboardMarkup(keyboard),
+            parse_mode="Markdown"
+        )
+
+    except Exception as e:
+        logger.error(f"Error creating new pack: {e}")
+        await status_msg.edit_text(f"Failed to create pack. Error: {e}")
+
+    context.user_data.pop('newpack_title', None)
+    context.user_data.pop('newpack_sticker_data', None)
+    return ConversationHandler.END
+
+# --- ADMIN BROADCAST ---
+async def broadcast_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id != ADMIN_ID:
+        return  # Silently ignore non-admins
+
+    # Extract message text after /broadcast (supports newlines/formatting)
+    raw_text = update.message.text or ""
+    parts = raw_text.split(maxsplit=1)
+    if len(parts) < 2 or not parts[1].strip():
+        await update.message.reply_text(
+            "Usage:\n`/broadcast Your update message here...`",
+            parse_mode="Markdown"
+        )
+        return
+
+    broadcast_text = parts[1].strip()
+    user_ids = get_all_unique_users()
+
+    if not user_ids:
+        await update.message.reply_text("No users found to broadcast to.")
+        return
+
+    status_msg = await update.message.reply_text(f"📢 Broadcasting to {len(user_ids)} users... ⏳")
+
+    sent = 0
+    failed = 0
+
+    for uid in user_ids:
+        try:
+            await context.bot.send_message(
+                chat_id=int(uid),
+                text=broadcast_text,
+                parse_mode="Markdown"
+            )
+            sent += 1
+        except Forbidden:
+            # User blocked the bot
+            failed += 1
+        except RetryAfter as e:
+            await asyncio.sleep(e.retry_after + 1)
+            try:
+                await context.bot.send_message(
+                    chat_id=int(uid),
+                    text=broadcast_text,
+                    parse_mode="Markdown"
+                )
+                sent += 1
+            except Exception:
+                failed += 1
+        except Exception as e:
+            logger.warning(f"Broadcast failed for {uid}: {e}")
+            failed += 1
+
+        await asyncio.sleep(0.05)  # ~20 msgs/sec to stay safely under Telegram limits
+
+    await status_msg.edit_text(
+        f"✅ **Broadcast Complete!**\n\n"
+        f"• Delivered: `{sent}`\n"
+        f"• Failed/Blocked: `{failed}`",
+        parse_mode="Markdown"
+    )
+
+async def post_init(application):
+    public_commands = [
+        BotCommand("start", "Start the bot and open the main menu"),
+        BotCommand("help", "Show all available commands"),
+        BotCommand("newpack", "Create a new sticker pack"),
+        BotCommand("clonepack", "Clone an existing sticker pack"),
+        BotCommand("mix", "Mix stickers into a custom pack"),
+        BotCommand("vault", "Manage your created sticker packs"),
+        BotCommand("makesticker", "Convert an image/photo to a sticker"),
+        BotCommand("addsticker", "Add a sticker to an existing pack"),
+        BotCommand("delsticker", "Remove a sticker from a pack"),
+        BotCommand("delpack", "Delete one of your sticker packs"),
+        BotCommand("setpackicon", "Set a custom icon for a pack"),
+        BotCommand("renamepack", "Rename an existing sticker pack"),
+        BotCommand("editsticker", "Edit emojis assigned to a sticker"),
+        BotCommand("mergepacks", "Merge two packs into a new pack"),
+        BotCommand("appendpack", "Append stickers from one pack to another"),
+        BotCommand("towhatsapp", "Export a pack for WhatsApp"),
+        BotCommand("lang", "Change bot language"),
+        BotCommand("about", "Learn more about this bot"),
+        BotCommand("abort", "Cancel the current operation"),
+    ]
+
+    # Set default menu for all regular users (no /broadcast)
+    await application.bot.set_my_commands(
+        commands=public_commands,
+        scope=BotCommandScopeDefault()
+    )
+
+    # Set menu for admin chat only (includes /broadcast)
+    if ADMIN_ID:
+        admin_commands = public_commands + [
+            BotCommand("broadcast", "Send an update message to all users")
+        ]
+        try:
+            await application.bot.set_my_commands(
+                commands=admin_commands,
+                scope=BotCommandScopeChat(chat_id=ADMIN_ID)
+            )
+        except Exception as e:
+            logger.warning(f"Could not set admin scoped commands: {e}")
+
 if __name__ == '__main__':
     if not BOT_TOKEN:
         logger.error("BOT_TOKEN is missing! Please set it in a .env file.")
         exit(1)
         
-    application = ApplicationBuilder().token(BOT_TOKEN).read_timeout(60).write_timeout(60).connect_timeout(60).pool_timeout(60).build()
+    application = ApplicationBuilder().token(BOT_TOKEN).post_init(post_init).read_timeout(60).write_timeout(60).connect_timeout(60).pool_timeout(60).build()
     
     start_handler = CommandHandler('start', start_command)
     help_handler = CommandHandler('help', help_command)
@@ -1118,6 +1436,7 @@ if __name__ == '__main__':
     application.add_handler(CommandHandler('vault', vault_command))
     application.add_handler(CommandHandler('about', about_command))
     application.add_handler(CommandHandler('lang', lang_command))
+    application.add_handler(CommandHandler('broadcast', broadcast_command))
     application.add_handler(CallbackQueryHandler(menu_callback, pattern='^(menu_|setlang_)'))
     application.add_handler(clonepack_handler)
     application.add_handler(mix_handler)
@@ -1211,6 +1530,27 @@ if __name__ == '__main__':
             APPENDPACK_DEST: [MessageHandler(filters.Sticker.ALL, appendpack_receive_dest)],
             APPENDPACK_SRC: [MessageHandler(filters.Sticker.ALL, appendpack_receive_src)],
             APPENDPACK_CONFIRM_PARTIAL: [CallbackQueryHandler(appendpack_confirm_partial, pattern='^(append_partial|cancel_append_partial)$')]
+        },
+        fallbacks=[CommandHandler('abort', abort_command)]
+    ))
+
+    application.add_handler(ConversationHandler(
+        entry_points=[CommandHandler('newpack', newpack_start)],
+        states={
+            NEWPACK_TITLE: [
+                MessageHandler(filters.TEXT & ~filters.COMMAND, newpack_receive_title),
+                CallbackQueryHandler(cancel_newpack_callback, pattern='^cancel_newpack$')
+            ],
+            NEWPACK_FIRST_STICKER: [
+                MessageHandler(filters.Sticker.ALL | filters.PHOTO | filters.Document.IMAGE, newpack_receive_first_sticker),
+                CallbackQueryHandler(cancel_newpack_callback, pattern='^cancel_newpack$')
+            ],
+            NEWPACK_EMOJI: [
+                MessageHandler(filters.TEXT & ~filters.COMMAND, newpack_receive_emoji),
+                CommandHandler('skip', newpack_receive_emoji),
+                CallbackQueryHandler(newpack_receive_emoji, pattern='^skip_newpack_emoji$'),
+                CallbackQueryHandler(cancel_newpack_callback, pattern='^cancel_newpack$')
+            ]
         },
         fallbacks=[CommandHandler('abort', abort_command)]
     ))

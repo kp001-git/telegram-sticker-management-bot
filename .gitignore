@@ -1,6 +1,7 @@
 .env
 venv/
 __pycache__/
+users.json
 user_packs.json
 user_langs.json
 *.zip
