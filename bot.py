@@ -10,8 +10,10 @@ from telegram import (
     BotCommandScopeDefault,
     BotCommandScopeChat,
 )
-from telegram.ext import ApplicationBuilder, ContextTypes, CommandHandler, ConversationHandler, MessageHandler, CallbackQueryHandler, filters
+from telegram.ext import ApplicationBuilder, ContextTypes, CommandHandler, ConversationHandler, MessageHandler, CallbackQueryHandler, TypeHandler, filters
 from telegram.error import RetryAfter, TimedOut, NetworkError, Forbidden
+from datetime import datetime, timezone
+import html
 import string
 import random
 import asyncio
@@ -30,6 +32,12 @@ from translations import TRANSLATIONS
 load_dotenv()
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
+BACKUP_CHANNEL_ID = int(os.getenv("BACKUP_CHANNEL_ID", "0"))
+
+BACKUP_FILENAME = "chanchalstkbot_backup.json"
+BACKUP_CAPTION = "#chanchalstkbot_db"
+_backup_bot = None
+_backup_task = None
 
 # Setup logging
 logging.basicConfig(
@@ -38,25 +46,56 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
+def _write_json_file(path, data):
+    with open(path, 'w', encoding='utf-8') as f:
+        json.dump(data, f, ensure_ascii=False)
+
+def _read_json_file(path, default):
+    if os.path.exists(path):
+        try:
+            with open(path, 'r', encoding='utf-8') as f:
+                return json.load(f)
+        except Exception as e:
+            logger.warning(f"Failed to read {path}: {e}")
+    return default
+
+async def _debounced_backup():
+    try:
+        await asyncio.sleep(5)
+        if _backup_bot is not None:
+            await push_backup_to_telegram(_backup_bot)
+    except asyncio.CancelledError:
+        pass
+    except Exception as e:
+        logger.warning(f"Scheduled backup failed: {e}")
+
+def schedule_backup():
+    global _backup_task
+    if not BACKUP_CHANNEL_ID or _backup_bot is None:
+        return
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    if _backup_task is not None and not _backup_task.done():
+        _backup_task.cancel()
+    _backup_task = loop.create_task(_debounced_backup())
+
 def load_user_packs():
-    if os.path.exists('user_packs.json'):
-        with open('user_packs.json', 'r') as f:
-            return json.load(f)
-    return {}
+    data = _read_json_file('user_packs.json', {})
+    return data if isinstance(data, dict) else {}
 
 def save_user_packs(packs):
-    with open('user_packs.json', 'w') as f:
-        json.dump(packs, f)
+    _write_json_file('user_packs.json', packs)
+    schedule_backup()
 
 def load_user_langs():
-    if os.path.exists('user_langs.json'):
-        with open('user_langs.json', 'r') as f:
-            return json.load(f)
-    return {}
+    data = _read_json_file('user_langs.json', {})
+    return data if isinstance(data, dict) else {}
 
 def save_user_langs(langs):
-    with open('user_langs.json', 'w') as f:
-        json.dump(langs, f)
+    _write_json_file('user_langs.json', langs)
+    schedule_backup()
 
 def get_lang(user_id):
     langs = load_user_langs()
@@ -72,29 +111,199 @@ def add_user_pack(user_id, pack_name):
     save_user_packs(packs)
 
 def load_users():
-    if os.path.exists('users.json'):
-        with open('users.json', 'r') as f:
-            return json.load(f)
-    return []
+    data = _read_json_file('users.json', {})
+    if isinstance(data, list):
+        return {str(uid): {} for uid in data}
+    return data if isinstance(data, dict) else {}
 
-def save_user(user_id):
+def save_users(users):
+    _write_json_file('users.json', users)
+    schedule_backup()
+
+def save_user(user_id, first_name="", username=""):
     users = load_users()
     user_id_str = str(user_id)
-    if user_id_str not in users:
-        users.append(user_id_str)
-        with open('users.json', 'w') as f:
-            json.dump(users, f)
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    profile = users.get(user_id_str)
+    if not isinstance(profile, dict) or not profile:
+        users[user_id_str] = {
+            "first_name": first_name or "",
+            "username": username or "",
+            "joined_at": now_iso,
+            "last_active": now_iso,
+            "total_actions": 0,
+        }
+    else:
+        if first_name:
+            profile["first_name"] = first_name
+        if username is not None:
+            profile["username"] = username
+        profile.setdefault("joined_at", now_iso)
+        profile["last_active"] = now_iso
+        profile.setdefault("total_actions", 0)
+    save_users(users)
+
+def load_user_logs():
+    data = _read_json_file('user_logs.json', [])
+    return data if isinstance(data, list) else []
+
+def save_user_logs(logs):
+    _write_json_file('user_logs.json', logs[-1000:])
+    schedule_backup()
 
 def get_all_unique_users():
     # Combine IDs from users.json, user_packs.json, and user_langs.json
-    all_ids = set(load_users())
+    all_ids = set(load_users().keys())
     all_ids.update(load_user_packs().keys())
     all_ids.update(load_user_langs().keys())
     return list(all_ids)
 
+async def track_activity_middleware(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    if not user or user.is_bot:
+        return
+
+    action = ""
+    details = ""
+
+    if update.message:
+        msg = update.message
+        if msg.text and msg.text.startswith('/'):
+            action = msg.text.split()[0].split('@')[0]
+            if action == "/broadcast":
+                details = "(admin broadcast)"
+            else:
+                details = msg.text[len(action):].strip()[:120]
+        elif msg.sticker:
+            action = "sticker_sent"
+            if msg.sticker.set_name:
+                details = f"pack={msg.sticker.set_name}"
+        elif msg.photo:
+            action = "photo_sent"
+        elif msg.document:
+            action = "document_sent"
+            details = (msg.document.file_name or "")[:120]
+        elif msg.text:
+            action = "text_input"
+            details = msg.text.strip()[:120]
+    elif update.callback_query:
+        data = update.callback_query.data or ""
+        action = f"callback:{data}"
+        if data.startswith("setlang_"):
+            details = f"lang={data.split('_', 1)[1]}"
+
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    user_id_str = str(user.id)
+
+    users = load_users()
+    profile = users.get(user_id_str)
+    if not isinstance(profile, dict) or not profile:
+        profile = {
+            "first_name": user.first_name or "",
+            "username": user.username or "",
+            "joined_at": now_iso,
+            "last_active": now_iso,
+            "total_actions": 0,
+        }
+    else:
+        profile["first_name"] = user.first_name or profile.get("first_name", "")
+        profile["username"] = user.username or ""
+        profile.setdefault("joined_at", now_iso)
+        profile["last_active"] = now_iso
+        profile.setdefault("total_actions", 0)
+
+    if action:
+        profile["total_actions"] += 1
+        logs = load_user_logs()
+        logs.append({
+            "timestamp": now_iso,
+            "user_id": user_id_str,
+            "username": user.username or "",
+            "action": action,
+            "details": details,
+        })
+        _write_json_file('user_logs.json', logs[-1000:])
+
+    users[user_id_str] = profile
+    _write_json_file('users.json', users)
+    schedule_backup()
+
+async def push_backup_to_telegram(bot):
+    if not BACKUP_CHANNEL_ID:
+        return False
+
+    bundle = {
+        "bot": "ChanchalStkBot",
+        "exported_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "users": load_users(),
+        "user_packs": load_user_packs(),
+        "user_langs": load_user_langs(),
+        "user_logs": load_user_logs(),
+    }
+    payload = json.dumps(bundle, ensure_ascii=False, indent=2).encode("utf-8")
+    bio = BytesIO(payload)
+    bio.name = BACKUP_FILENAME
+
+    try:
+        chat = await bot.get_chat(BACKUP_CHANNEL_ID)
+        pinned = chat.pinned_message
+        if pinned and pinned.document and pinned.document.file_name == BACKUP_FILENAME:
+            try:
+                await bot.delete_message(chat_id=BACKUP_CHANNEL_ID, message_id=pinned.message_id)
+            except Exception as e:
+                logger.warning(f"Could not delete previous pinned backup: {e}")
+
+        sent_msg = await bot.send_document(
+            chat_id=BACKUP_CHANNEL_ID,
+            document=bio,
+            caption=BACKUP_CAPTION,
+            disable_notification=True,
+        )
+        await bot.pin_chat_message(
+            chat_id=BACKUP_CHANNEL_ID,
+            message_id=sent_msg.message_id,
+            disable_notification=True,
+        )
+        return True
+    except Exception as e:
+        logger.error(f"Failed to push backup to Telegram: {e}")
+        return False
+
+async def restore_backup_from_telegram(bot):
+    if not BACKUP_CHANNEL_ID:
+        return
+
+    try:
+        chat = await bot.get_chat(BACKUP_CHANNEL_ID)
+        pinned = chat.pinned_message
+        if not pinned or not pinned.document or pinned.document.file_name != BACKUP_FILENAME:
+            logger.info("No matching pinned backup found for ChanchalStkBot; starting with local state.")
+            return
+
+        tg_file = await pinned.document.get_file()
+        raw_bytes = await tg_file.download_as_bytearray()
+        bundle = json.loads(bytes(raw_bytes).decode("utf-8"))
+
+        if isinstance(bundle.get("users"), dict):
+            _write_json_file('users.json', bundle["users"])
+        if isinstance(bundle.get("user_packs"), dict):
+            _write_json_file('user_packs.json', bundle["user_packs"])
+        if isinstance(bundle.get("user_langs"), dict):
+            _write_json_file('user_langs.json', bundle["user_langs"])
+        if isinstance(bundle.get("user_logs"), list):
+            _write_json_file('user_logs.json', bundle["user_logs"][-1000:])
+
+        logger.info(
+            f"Restored backup from Telegram: "
+            f"{len(bundle.get('users', {}))} users, "
+            f"{len(bundle.get('user_packs', {}))} pack owners, "
+            f"{len(bundle.get('user_logs', []))} logs."
+        )
+    except Exception as e:
+        logger.error(f"Failed to restore backup from Telegram: {e}")
+
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
-    save_user(user_id)
     lang = get_lang(user_id)
     t = TRANSLATIONS.get(lang, TRANSLATIONS['en'])
     
@@ -1349,7 +1558,59 @@ async def broadcast_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         parse_mode="Markdown"
     )
 
+# --- ADMIN BACKUP & STATS ---
+async def backup_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id != ADMIN_ID:
+        return
+    if not BACKUP_CHANNEL_ID:
+        await update.message.reply_text("BACKUP_CHANNEL_ID is not configured.")
+        return
+
+    status_msg = await update.message.reply_text("⏳ Pushing backup to Telegram...")
+    ok = await push_backup_to_telegram(context.bot)
+    if ok:
+        await status_msg.edit_text("✅ Backup pushed and pinned successfully.")
+    else:
+        await status_msg.edit_text("❌ Backup failed. Check logs for details.")
+
+async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id != ADMIN_ID:
+        return
+
+    total_users = len(get_all_unique_users())
+    packs = load_user_packs()
+    total_packs = sum(len(v) for v in packs.values())
+    logs = load_user_logs()
+    recent = list(reversed(logs[-10:]))
+
+    lines = [
+        "<b>📊 Bot Stats</b>",
+        f"• Total Unique Users: <code>{total_users}</code>",
+        f"• Total Packs Created: <code>{total_packs}</code>",
+        f"• Total Logged Events: <code>{len(logs)}</code>",
+        "",
+        "<b>🕒 Last 10 Actions:</b>",
+    ]
+    if not recent:
+        lines.append("<i>No activity logged yet.</i>")
+    else:
+        for entry in recent:
+            ts = html.escape(entry.get("timestamp", ""))
+            uid = html.escape(str(entry.get("user_id", "")))
+            uname = entry.get("username", "")
+            who = f"@{html.escape(uname)}" if uname else f"<code>{uid}</code>"
+            act = html.escape(entry.get("action", ""))
+            det = entry.get("details", "")
+            det_str = f" — <i>{html.escape(det)}</i>" if det else ""
+            lines.append(f"• <code>{ts}</code> | {who}: <code>{act}</code>{det_str}")
+
+    await update.message.reply_text("\n".join(lines), parse_mode="HTML")
+
 async def post_init(application):
+    global _backup_bot
+    _backup_bot = application.bot
+
+    await restore_backup_from_telegram(application.bot)
     public_commands = [
         BotCommand("start", "Start the bot and open the main menu"),
         BotCommand("help", "Show all available commands"),
@@ -1378,10 +1639,12 @@ async def post_init(application):
         scope=BotCommandScopeDefault()
     )
 
-    # Set menu for admin chat only (includes /broadcast)
+    # Set menu for admin chat only (includes /broadcast, /backup, /stats)
     if ADMIN_ID:
         admin_commands = public_commands + [
-            BotCommand("broadcast", "Send an update message to all users")
+            BotCommand("broadcast", "Send an update message to all users"),
+            BotCommand("backup", "Force immediate backup to channel"),
+            BotCommand("stats", "View bot stats and recent user actions"),
         ]
         try:
             await application.bot.set_my_commands(
@@ -1431,12 +1694,15 @@ if __name__ == '__main__':
         fallbacks=[CommandHandler('abort', abort_command)]
     )
     
+    application.add_handler(TypeHandler(Update, track_activity_middleware), group=-1)
     application.add_handler(start_handler)
     application.add_handler(help_handler)
     application.add_handler(CommandHandler('vault', vault_command))
     application.add_handler(CommandHandler('about', about_command))
     application.add_handler(CommandHandler('lang', lang_command))
     application.add_handler(CommandHandler('broadcast', broadcast_command))
+    application.add_handler(CommandHandler('backup', backup_command))
+    application.add_handler(CommandHandler('stats', stats_command))
     application.add_handler(CallbackQueryHandler(menu_callback, pattern='^(menu_|setlang_)'))
     application.add_handler(clonepack_handler)
     application.add_handler(mix_handler)

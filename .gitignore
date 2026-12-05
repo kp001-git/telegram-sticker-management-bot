@@ -2,6 +2,8 @@
 venv/
 __pycache__/
 users.json
+user_logs.json
 user_packs.json
+user_logs.json
 user_langs.json
 *.zip
