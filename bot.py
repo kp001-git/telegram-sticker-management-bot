@@ -12,7 +12,7 @@ from telegram import (
 )
 from telegram.ext import ApplicationBuilder, ContextTypes, CommandHandler, ConversationHandler, MessageHandler, CallbackQueryHandler, TypeHandler, filters
 from telegram.error import RetryAfter, TimedOut, NetworkError, Forbidden
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 import html
 import string
 import random
@@ -36,8 +36,30 @@ BACKUP_CHANNEL_ID = int(os.getenv("BACKUP_CHANNEL_ID", "0"))
 
 BACKUP_FILENAME = "chanchalstkbot_backup.json"
 BACKUP_CAPTION = "#chanchalstkbot_db"
+IST = timezone(timedelta(hours=5, minutes=30))
+IST_FORMAT = "%Y-%m-%d %I:%M:%S %p IST"
 _backup_bot = None
 _backup_task = None
+
+def get_ist_now():
+    return datetime.now(IST)
+
+def now_ist_str():
+    return get_ist_now().strftime(IST_FORMAT)
+
+def format_to_ist(ts_str):
+    if not ts_str:
+        return ""
+    if ts_str.endswith("IST"):
+        return ts_str
+    try:
+        normalized = ts_str[:-1] + "+00:00" if ts_str.endswith("Z") else ts_str
+        dt = datetime.fromisoformat(normalized)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(IST).strftime(IST_FORMAT)
+    except Exception:
+        return ts_str
 
 # Setup logging
 logging.basicConfig(
@@ -123,14 +145,14 @@ def save_users(users):
 def save_user(user_id, first_name="", username=""):
     users = load_users()
     user_id_str = str(user_id)
-    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    now_ts = now_ist_str()
     profile = users.get(user_id_str)
     if not isinstance(profile, dict) or not profile:
         users[user_id_str] = {
             "first_name": first_name or "",
             "username": username or "",
-            "joined_at": now_iso,
-            "last_active": now_iso,
+            "joined_at": now_ts,
+            "last_active": now_ts,
             "total_actions": 0,
         }
     else:
@@ -138,8 +160,8 @@ def save_user(user_id, first_name="", username=""):
             profile["first_name"] = first_name
         if username is not None:
             profile["username"] = username
-        profile.setdefault("joined_at", now_iso)
-        profile["last_active"] = now_iso
+        profile.setdefault("joined_at", now_ts)
+        profile["last_active"] = now_ts
         profile.setdefault("total_actions", 0)
     save_users(users)
 
@@ -192,7 +214,7 @@ async def track_activity_middleware(update: Update, context: ContextTypes.DEFAUL
         if data.startswith("setlang_"):
             details = f"lang={data.split('_', 1)[1]}"
 
-    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    now_ts = now_ist_str()
     user_id_str = str(user.id)
 
     users = load_users()
@@ -201,22 +223,22 @@ async def track_activity_middleware(update: Update, context: ContextTypes.DEFAUL
         profile = {
             "first_name": user.first_name or "",
             "username": user.username or "",
-            "joined_at": now_iso,
-            "last_active": now_iso,
+            "joined_at": now_ts,
+            "last_active": now_ts,
             "total_actions": 0,
         }
     else:
         profile["first_name"] = user.first_name or profile.get("first_name", "")
         profile["username"] = user.username or ""
-        profile.setdefault("joined_at", now_iso)
-        profile["last_active"] = now_iso
+        profile.setdefault("joined_at", now_ts)
+        profile["last_active"] = now_ts
         profile.setdefault("total_actions", 0)
 
     if action:
         profile["total_actions"] += 1
         logs = load_user_logs()
         logs.append({
-            "timestamp": now_iso,
+            "timestamp": now_ts,
             "user_id": user_id_str,
             "username": user.username or "",
             "action": action,
@@ -232,9 +254,10 @@ async def push_backup_to_telegram(bot):
     if not BACKUP_CHANNEL_ID:
         return False
 
+    exported_at = now_ist_str()
     bundle = {
         "bot": "ChanchalStkBot",
-        "exported_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "exported_at": exported_at,
         "users": load_users(),
         "user_packs": load_user_packs(),
         "user_langs": load_user_langs(),
@@ -256,7 +279,7 @@ async def push_backup_to_telegram(bot):
         sent_msg = await bot.send_document(
             chat_id=BACKUP_CHANNEL_ID,
             document=bio,
-            caption=BACKUP_CAPTION,
+            caption=f"{BACKUP_CAPTION}\nUpdated: {exported_at}",
             disable_notification=True,
         )
         await bot.pin_chat_message(
@@ -1584,7 +1607,7 @@ async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     recent = list(reversed(logs[-10:]))
 
     lines = [
-        "<b>📊 Bot Stats</b>",
+        f"<b>📊 Bot Stats</b> (<code>{html.escape(now_ist_str())}</code>)",
         f"• Total Unique Users: <code>{total_users}</code>",
         f"• Total Packs Created: <code>{total_packs}</code>",
         f"• Total Logged Events: <code>{len(logs)}</code>",
@@ -1595,7 +1618,7 @@ async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         lines.append("<i>No activity logged yet.</i>")
     else:
         for entry in recent:
-            ts = html.escape(entry.get("timestamp", ""))
+            ts = html.escape(format_to_ist(entry.get("timestamp", "")))
             uid = html.escape(str(entry.get("user_id", "")))
             uname = entry.get("username", "")
             who = f"@{html.escape(uname)}" if uname else f"<code>{uid}</code>"
